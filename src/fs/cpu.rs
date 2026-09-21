@@ -35,7 +35,7 @@ pub struct CpuController {
 }
 
 /// The current state of the control group and its processes.
-#[derive(Debug)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cpu {
     /// Reports CPU time statistics.
@@ -118,21 +118,11 @@ impl CpuController {
         }
     }
 
-    /// Returns CPU time statistics based on the processes in the control group.
-    pub fn cpu(&self) -> Cpu {
-        Cpu {
-            stat: self
-                .open_path("cpu.stat", false)
-                .and_then(|mut file| {
-                    let mut s = String::new();
-                    let res = file.read_to_string(&mut s);
-                    match res {
-                        Ok(_) => Ok(s),
-                        Err(e) => Err(Error::with_cause(ReadFailed("cpu.stat".to_string()), e)),
-                    }
-                })
-                .unwrap_or_default(),
-        }
+    /// Read the original `cpu.stat` text, preserving whitespace and I/O errors.
+    pub fn cpu(&self) -> Result<Cpu> {
+        Ok(Cpu {
+            stat: self.read_raw_value("cpu.stat", str::parse::<String>)?,
+        })
     }
 
     /// Configures the CPU bandwidth (in relative relation to other control groups and this control
@@ -276,4 +266,36 @@ fn parse_cfs_quota_and_period(mut file: File) -> Result<CfsQuotaAndPeriod> {
         .map_err(|e| Error::with_cause(ParseError, e))?;
 
     Ok(CfsQuotaAndPeriod { quota, period })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestDir;
+    use std::error::Error as _;
+    use std::fs;
+
+    #[test]
+    fn cpu_preserves_raw_text_and_io_errors() {
+        let dir = TestDir::new("cpu-stat");
+        let cpu = CpuController::new(dir.to_path_buf(), dir.to_path_buf(), true);
+        let target = dir.join("cpu.stat");
+        let error = cpu.cpu().unwrap_err();
+        assert!(
+            matches!(error.source().unwrap().downcast_ref::<ReadFileError>(),
+            Some(ReadFileError::Open { path, cause })
+            if path == &target && cause.raw_os_error() == Some(libc::ENOENT))
+        );
+        fs::create_dir(&target).unwrap();
+        let error = cpu.cpu().unwrap_err();
+        assert!(
+            matches!(error.source().unwrap().downcast_ref::<ReadFileError>(),
+            Some(ReadFileError::Read { path, cause })
+            if path == &target && cause.raw_os_error() == Some(libc::EISDIR))
+        );
+        fs::remove_dir(&target).unwrap();
+        let raw = "usage_usec 5\nuser_usec 4\n";
+        fs::write(target, raw).unwrap();
+        assert_eq!(cpu.cpu().unwrap().stat, raw);
+    }
 }

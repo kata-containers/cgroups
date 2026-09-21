@@ -54,7 +54,7 @@ impl ControllerInternal for HugeTlbController {
         let res: &HugePageResources = &res.hugepages;
 
         for i in &res.limits {
-            let _ = self.set_limit_in_bytes(&i.size, i.limit);
+            self.set_limit_in_bytes(&i.size, i.limit)?;
             if self.limit_in_bytes(&i.size)? != i.limit {
                 return Err(Error::new(Other));
             }

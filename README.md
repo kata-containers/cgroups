@@ -66,13 +66,58 @@ cg.delete();
   directory is confirmed absent. `FsManager::destroy()` tolerates absent cgroups
   and v2 threaded `cgroup.procs` reads returning `EOPNOTSUPP`; other membership
   read failures propagate and removal enforces emptiness.
-  `stats()` remains best effort and omits CPU accounting on required-read failure.
+  OCI `stats()` remains best effort. Check the optional CPU accounting,
+  throttling, memory, swap and kernel memory samples before using them.
+  A failed required read now omits only the affected sample. On v2,
+  `memory.kernel_memory` is always `None` where 0.5.1 returned a sample
+  with default counters. An unlimited `memory.swap.max` now yields `-1`
+  instead of `0` in the OCI `memory.memory_swap` sample's `limit` and in
+  the `limit_in_bytes` field returned by `MemController::memswap()` and
+  `memswap_v2()`. Treat `0` as a zero-byte limit.
+- `CpuController::cpu()`, `NetPrioController::prio_idx()` and the
+  `MemController` readers `memory_stat()`, `kmem_stat()`, `kmem_tcp_stat()`,
+  `memswap()` and `memswap_v2()` now return `fs::error::Result<T>`. In 0.5.1,
+  failures could yield defaults or partial statistics. A malformed record in
+  `memory.stat`, `memory.numa_stat`, or `memory.oom_control` now fails the
+  entire `memory_stat()` read. Use `?` or handle errors explicitly.
+  `ReadFileError` identifies the file and `KeyedParseError`
+  identifies the malformed memory record. On v2, `memory_stat()?.swappiness`
+  is now zero. Read swap bytes from `memswap()?.usage_in_bytes`.
+- `MemController::get_mem()` keeps its `Result<SetMemory>` signature. It now
+  reports I/O and parse errors that 0.5.1 replaced with defaults. Call it
+  only on v2 and handle `None` for controls absent at the hierarchy root.
+  At that root, `memory_stat()` still requires `memory.stat`. A missing
+  usage counter yields `0` and a missing hard limit yields `-1` (unlimited).
+- OCI `FsManager` memory updates now propagate failures reading the v1 hard
+  limit for write ordering or v2 usage for limit checks. In 0.5.1, a failed
+  read could be treated as zero. Resolve the read error before retrying.
 - `CpuSet::sched_relax_domain_level` changed from `u64` in 0.5.1 to
   `Option<i64>`. Handle `None` for an unavailable interface and preserve
   `Some(-1)` as the system-default request.
-- `Cgroup::apply()` and `CpuSetController::apply()` now propagate cpuset write
-  failures ignored in 0.5.1. Updates are not rolled back; earlier writes may
-  have taken effect.
+- `Cgroup::apply()` and `Controller::apply()` now propagate failures from
+  cpuset, memory, hugetlb, and network priority setters that 0.5.1 ignored.
+  Handle the returned error and check which settings took effect before
+  retrying. Earlier writes are not rolled back. I/O for valid custom
+  attribute names remains best effort.
+- On v2, `MemController::set_soft_limit(-1)` and `apply()` with
+  `memory_soft_limit = Some(-1)` now return `ErrorKind::CgroupVersion`
+  before writing. In 0.5.1 the setter wrote an invalid `-1` to `memory.low`
+  and `apply()` ignored the failure. OCI `FsManager::set()` also rejects
+  `reservation = -1` before writing. Omit the setting to leave protection
+  unchanged or use `set_soft_limit(0)` to remove protection.
+- On v1, `MemController::set_kmem_limit()` now warns and succeeds when an
+  existing cgroup lacks `memory.kmem.limit_in_bytes`. In 0.5.1 the setter
+  returned an open error. Check for the file if you require kmem support.
+  A missing cgroup or a permission error still fails.
+- On v1, `apply()` and OCI `FsManager` now validate both limits before
+  writing them in an order that keeps memory within the combined limit.
+  In 0.5.1, an invalid pair could leave one limit changed. Supply
+  `memory_hard_limit` and `memory_swap_limit` together (OCI `limit` and
+  `swap`). Use `-1` for unlimited. An invalid pair returns
+  `ErrorKind::InvalidOperation` with an `fs::memory::InvalidMemoryLimits`
+  source containing the requested `memory` and `memsw` values. OCI wraps
+  the error in `oci::Error::Cgroupfs`.
+  On v2, the swap limit applies to swap alone.
 - Resource write errors use controller file names and serialized values;
   open failures previously reported a full path and placeholder. Update
   `WriteFailed` matches and downcast the immediate source to

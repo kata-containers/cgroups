@@ -623,8 +623,8 @@ mod tests {
             .unwrap();
         run_set_resources(linux_resources, |manager| {
             let controller: &MemController = controller(&manager.fs_manager);
-            let memory_stat = controller.memory_stat();
-            let memory_swap_stat = controller.memswap();
+            let memory_stat = controller.memory_stat().unwrap();
+            let memory_swap_stat = controller.memswap().unwrap();
 
             assert_eq!(memory_stat.limit_in_bytes, MEMORY_512M);
             assert_eq!(memory_swap_stat.limit_in_bytes, MEMORY_512M);
@@ -649,7 +649,7 @@ mod tests {
             .unwrap();
         run_set_resources(linux_resources, |manager| {
             let controller: &MemController = controller(&manager.fs_manager);
-            let memory_stat = controller.memory_stat();
+            let memory_stat = controller.memory_stat().unwrap();
             assert_eq!(memory_stat.limit_in_bytes, MEMORY_512M);
         });
     }

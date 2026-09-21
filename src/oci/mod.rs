@@ -79,7 +79,8 @@ pub trait Manager: Send + Sync {
     ///   /sys/devices/system/cpu/online`, e.g. "0-3,6-7".
     fn enable_cpus_topdown(&self, cpus: &str) -> Result<()>;
 
-    /// Get cgroup stats.
+    /// Get best-effort cgroup statistics. The built-in managers omit CPU
+    /// and memory samples whose required controller reads fail.
     fn stats(&self) -> CgroupStats;
 
     /// Borrow the process membership records captured by discovery.

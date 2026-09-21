@@ -24,7 +24,7 @@ use crate::fs::devices::{DevicePermissions, DeviceType, DevicesController};
 use crate::fs::error::{Error as FsError, ErrorKind as FsErrorKind, Result as FsResult};
 use crate::fs::freezer::FreezerController;
 use crate::fs::hugetlb::HugeTlbController;
-use crate::fs::memory::MemController;
+use crate::fs::memory::{validate_v2_soft_limit, MemController};
 use crate::fs::net_cls::NetClsController;
 use crate::fs::net_prio::NetPrioController;
 use crate::fs::pid::PidController;
@@ -308,48 +308,20 @@ impl FsManager {
         Ok(())
     }
 
-    fn set_mem_and_memswap_v1(&self, limit: i64, mut swap_limit: i64) -> Result<()> {
-        let controller: &MemController = self.controller()?;
-
-        // If the memory update is set to -1 and the swap is not set
-        // explicitly, we should also set swap to -1, it means
-        // unlimited memory.
-        if limit == -1 && swap_limit == 0 {
-            swap_limit = -1;
-        }
-
-        if limit != 0 && swap_limit != 0 {
-            let memory = controller.memory_stat();
-            let limit_actual = memory.limit_in_bytes;
-
-            // When update memory limit, we should adapt the write sequence
-            // for memory and swap memory, so it won't fail because the new
-            // value and the old value don't fit kernel's validation.
-            if swap_limit == -1 || limit_actual < swap_limit {
-                controller.set_memswap_limit(swap_limit)?;
-                controller.set_limit(limit)?;
-
-                return Ok(());
-            }
-        }
-
-        if limit != 0 {
-            controller.set_limit(limit)?;
-        }
-        if swap_limit != 0 {
-            controller.set_memswap_limit(swap_limit)?;
-        }
-
-        Ok(())
-    }
-
     fn set_memory_v1(&self, linux_memory: &LinuxMemory) -> Result<()> {
         let controller: &MemController = self.controller()?;
 
-        let mem_limit = linux_memory.limit().unwrap_or(0);
-        let memswap_limit = linux_memory.swap().unwrap_or(0);
-
-        self.set_mem_and_memswap_v1(mem_limit, memswap_limit)?;
+        // OCI treats zero as unset. Unlimited memory also lifts the combined
+        // limit when the request omits swap.
+        let memory = linux_memory.limit().unwrap_or(0);
+        let memsw = linux_memory.swap().unwrap_or(0);
+        match (memory, memsw) {
+            (0, 0) => {}
+            (0, memsw) => controller.set_memswap_limit(memsw)?,
+            (-1, 0) => controller.set_v1_limits(-1, -1)?,
+            (memory, 0) => controller.set_limit(memory)?,
+            (memory, memsw) => controller.set_v1_limits(memory, memsw)?,
+        }
 
         if let Some(reservation) = linux_memory.reservation() {
             controller.set_soft_limit(reservation)?;
@@ -388,8 +360,8 @@ impl FsManager {
             return Ok(());
         }
 
-        let memory_stat = controller.memory_stat();
-        let usage_actual = memory_stat.usage_in_bytes;
+        // A missing usage counter cannot establish that a new limit is safe.
+        let usage_actual = controller.usage_in_bytes_v2()?;
 
         // Rejecting: memory+swap limit <= usage
         if memswap_limit > 0 && memswap_limit as u64 <= usage_actual {
@@ -652,7 +624,7 @@ impl FsManager {
 
     fn cpu_throttling_stats(&self) -> Result<CpuThrottlingStats> {
         let controller: &CpuController = self.controller()?;
-        let stats = controller.cpu().stat;
+        let stats = controller.cpu()?.stat;
 
         let periods = parse_value_from_tuples(&stats, "nr_periods").unwrap_or_default();
         let throttled_periods = parse_value_from_tuples(&stats, "nr_throttled").unwrap_or_default();
@@ -672,59 +644,24 @@ impl FsManager {
         }
     }
 
-    fn memory_stats(&self) -> Result<MemoryStats> {
-        let controller: &MemController = self.controller()?;
-        let memory_stats = controller.memory_stat();
-
-        Ok(MemoryStats {
-            usage: memory_stats.usage_in_bytes,
-            max_usage: memory_stats.max_usage_in_bytes,
-            limit: memory_stats.limit_in_bytes,
-            fail_cnt: memory_stats.fail_cnt,
-        })
-    }
-
-    fn memory_swap_stats(&self) -> Result<MemoryStats> {
-        let controller: &MemController = self.controller()?;
-        let memory_swap_stats = controller.memswap();
-
-        Ok(MemoryStats {
-            usage: memory_swap_stats.usage_in_bytes,
-            max_usage: memory_swap_stats.max_usage_in_bytes,
-            limit: memory_swap_stats.limit_in_bytes,
-            fail_cnt: memory_swap_stats.fail_cnt,
-        })
-    }
-
-    fn kernel_memory_stats(&self) -> Result<MemoryStats> {
-        let controller: &MemController = self.controller()?;
-        let kmem_stats = controller.kmem_stat();
-
-        Ok(MemoryStats {
-            usage: kmem_stats.usage_in_bytes,
-            max_usage: kmem_stats.max_usage_in_bytes,
-            limit: kmem_stats.limit_in_bytes,
-            fail_cnt: kmem_stats.fail_cnt,
-        })
-    }
-
     fn memory_cgroup_stats(&self) -> MemoryCgroupStats {
-        let memory = self.memory_stats().ok();
-        let memory_swap = self.memory_swap_stats().ok();
-        let kernel_memory = self.kernel_memory_stats().ok();
-
+        let Ok(controller) = self.controller::<MemController>() else {
+            return MemoryCgroupStats::default();
+        };
         let mut memory = MemoryCgroupStats {
-            memory,
-            memory_swap,
-            kernel_memory,
+            memory_swap: controller.memswap().ok().map(|swap| MemoryStats {
+                usage: swap.usage_in_bytes,
+                max_usage: swap.max_usage_in_bytes,
+                limit: swap.limit_in_bytes,
+                fail_cnt: swap.fail_cnt,
+            }),
+            kernel_memory: controller.kmem_counters().ok(),
             ..Default::default()
         };
 
-        let memory_stats = self
-            .controller::<MemController>()
-            .map(|c| c.memory_stat())
-            .ok();
-        if let Some(memstats) = &memory_stats {
+        // One sample supplies both the usage totals and the individual counters.
+        if let Ok(memstats) = controller.memory_counters() {
+            memory.memory = Some(memstats.totals);
             memory.use_hierarchy = memstats.use_hierarchy == 1;
             // Copy items from memstats.stat
             memory.cache = memstats.stat.cache;
@@ -902,6 +839,10 @@ impl Manager for FsManager {
     }
 
     fn set(&mut self, resources: &LinuxResources) -> Result<()> {
+        if let (true, Some(memory)) = (self.v2(), resources.memory()) {
+            validate_v2_soft_limit(memory.reservation())?;
+        }
+
         if let Some(cpu) = resources.cpu() {
             self.set_cpuset(cpu)?;
             self.set_cpu(cpu)?;
@@ -1697,6 +1638,269 @@ mod tests {
         assert_eq!(manager.stats().cpu.cpu_acct.unwrap().total_usage, 0);
     }
 
+    fn memory_limit_fixture(
+        version: CgroupVersion,
+    ) -> (crate::tests::TopologyFixture, FsManager, PathBuf) {
+        let fixture = crate::tests::topology_fixture(version, "memory");
+        let manager =
+            FsManager::new(fixture.topology.clone(), CgroupPath::new("limits").unwrap()).unwrap();
+        let dir = manager
+            .controller::<MemController>()
+            .unwrap()
+            .path()
+            .to_owned();
+        fs::create_dir_all(&dir).unwrap();
+        (fixture, manager, dir)
+    }
+
+    fn memory_limits(limit: i64, swap: i64) -> LinuxMemory {
+        LinuxMemoryBuilder::default()
+            .limit(limit)
+            .swap(swap)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_v2_unlimited_reservation_fails_before_cpu_and_memory_writes() {
+        let fixture = crate::tests::topology_fixture(CgroupVersion::V2, "cpuset cpu memory");
+        let mut manager =
+            FsManager::new(fixture.topology.clone(), CgroupPath::new("limits").unwrap()).unwrap();
+        let dir = manager
+            .controller::<MemController>()
+            .unwrap()
+            .path()
+            .to_owned();
+        fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("cpuset.cpus", "0-1"),
+            ("memory.max", "8192"),
+            ("memory.swap.max", "max"),
+            ("memory.low", "1024"),
+        ];
+        for (name, value) in files {
+            fs::write(dir.join(name), value).unwrap();
+        }
+        fs::write(dir.join("memory.current"), "0").unwrap();
+        let request = LinuxResourcesBuilder::default()
+            .cpu(LinuxCpuBuilder::default().cpus("0").build().unwrap())
+            .memory(
+                LinuxMemoryBuilder::default()
+                    .reservation(-1)
+                    .limit(4096)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(
+            matches!(manager.set(&request), Err(Error::Cgroupfs(e)) if e.kind() == &FsErrorKind::CgroupVersion)
+        );
+        for (name, value) in files {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn test_v1_memory_zero_leaves_the_limit_unset() {
+        let (_fixture, manager, dir) = memory_limit_fixture(CgroupVersion::V1);
+        let memory = dir.join("memory.limit_in_bytes");
+        let memsw = dir.join("memory.memsw.limit_in_bytes");
+        for (limit, swap, expected_memory, expected_memsw) in [
+            (0, 0, "8192", "16384"),
+            (4096, 0, "4096", "16384"),
+            (0, 8192, "8192", "8192"),
+            (-1, 0, "-1", "-1"),
+        ] {
+            fs::write(&memory, "8192").unwrap();
+            fs::write(&memsw, "16384").unwrap();
+            manager.set_memory(&memory_limits(limit, swap)).unwrap();
+            assert_eq!(fs::read_to_string(&memory).unwrap(), expected_memory);
+            assert_eq!(fs::read_to_string(&memsw).unwrap(), expected_memsw);
+        }
+    }
+
+    #[test]
+    fn test_v1_memory_pair_validation_and_write_order() {
+        let (_fixture, manager, dir) = memory_limit_fixture(CgroupVersion::V1);
+        let memory = dir.join("memory.limit_in_bytes");
+        let memsw = dir.join("memory.memsw.limit_in_bytes");
+        fs::write(&memory, "8192").unwrap();
+        fs::write(&memsw, "16384").unwrap();
+
+        for (hard, combined) in [(12288, 4096), (-1, 8192)] {
+            let request = memory_limits(hard, combined);
+            let Error::Cgroupfs(error) = manager.set_memory(&request).unwrap_err() else {
+                panic!("expected a cgroupfs error");
+            };
+            assert_eq!(error.kind(), &FsErrorKind::InvalidOperation);
+            let limits = error
+                .source()
+                .unwrap()
+                .downcast_ref::<crate::fs::memory::InvalidMemoryLimits>()
+                .unwrap();
+            assert_eq!((limits.memory, limits.memsw), (hard, combined));
+            assert_eq!(fs::read_to_string(&memory).unwrap(), "8192");
+            assert_eq!(fs::read_to_string(&memsw).unwrap(), "16384");
+        }
+
+        // At equality either order is legal. Fail the memsw write to verify
+        // it comes first, before the requested decrease in memory.
+        fs::remove_file(&memsw).unwrap();
+        fs::create_dir(&memsw).unwrap();
+        let request = memory_limits(4096, 8192);
+        let Error::Cgroupfs(error) = manager.set_memory(&request).unwrap_err() else {
+            panic!("expected a cgroupfs error");
+        };
+        assert_eq!(
+            error.kind(),
+            &FsErrorKind::WriteFailed("memory.memsw.limit_in_bytes".into(), "8192".into())
+        );
+        assert_eq!(fs::read_to_string(&memory).unwrap(), "8192");
+    }
+
+    #[test]
+    fn test_memory_updates_read_only_the_required_counter_before_writing() {
+        for version in [CgroupVersion::V1, CgroupVersion::V2] {
+            let (_fixture, manager, dir) = memory_limit_fixture(version);
+            let (current, limit, swap) = match version {
+                CgroupVersion::V1 => (
+                    "memory.limit_in_bytes",
+                    "memory.limit_in_bytes",
+                    "memory.memsw.limit_in_bytes",
+                ),
+                CgroupVersion::V2 => ("memory.current", "memory.max", "memory.swap.max"),
+            };
+            let request = memory_limits(MEMORY_512M, MEMORY_1G);
+            fs::write(dir.join(swap), "123").unwrap();
+            fs::write(dir.join(current), "bad").unwrap();
+            let err = manager.set_memory(&request).unwrap_err();
+            assert!(matches!(err, Error::Cgroupfs(ref e) if e.kind() == &FsErrorKind::ParseError));
+            assert_eq!(fs::read_to_string(dir.join(current)).unwrap(), "bad");
+            assert_eq!(fs::read_to_string(dir.join(swap)).unwrap(), "123");
+
+            fs::remove_file(dir.join(current)).unwrap();
+            let err = manager.set_memory(&request).unwrap_err();
+            assert!(matches!(err, Error::Cgroupfs(ref e) if e.is_not_found()));
+            assert!(!dir.join(limit).exists());
+            assert_eq!(fs::read_to_string(dir.join(swap)).unwrap(), "123");
+
+            // No unrelated memory statistics are needed to update the limits.
+            fs::write(dir.join(current), "4096").unwrap();
+            manager.set_memory(&request).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join(limit)).unwrap(),
+                MEMORY_512M.to_string()
+            );
+            if version == CgroupVersion::V1 {
+                // An unlimited memsw needs no comparison with the old limit.
+                fs::write(dir.join(current), "bad").unwrap();
+                let unlimited = LinuxMemoryBuilder::default().limit(-1_i64).build().unwrap();
+                manager.set_memory(&unlimited).unwrap();
+                assert_eq!(fs::read_to_string(dir.join(limit)).unwrap(), "-1");
+                assert_eq!(fs::read_to_string(dir.join(swap)).unwrap(), "-1");
+            }
+        }
+    }
+
+    #[test]
+    fn test_stats_v1_ignore_unreported_memory_files() {
+        let (_fixture, manager, dir) = memory_limit_fixture(CgroupVersion::V1);
+        for (name, value) in [
+            ("memory.usage_in_bytes", "4096"),
+            ("memory.max_usage_in_bytes", "6144"),
+            ("memory.limit_in_bytes", "8192"),
+            ("memory.soft_limit_in_bytes", "1024"),
+            ("memory.failcnt", "1"),
+            ("memory.use_hierarchy", "1"),
+            ("memory.stat", "cache 7\n"),
+            ("memory.kmem.usage_in_bytes", "5"),
+            ("memory.kmem.max_usage_in_bytes", "6"),
+            ("memory.kmem.failcnt", "2"),
+        ] {
+            fs::write(dir.join(name), value).unwrap();
+        }
+        for name in ["memory.numa_stat", "memory.kmem.slabinfo"] {
+            fs::create_dir(dir.join(name)).unwrap();
+        }
+        let controller = manager.controller::<MemController>().unwrap();
+        for error in [
+            controller.memory_stat().unwrap_err(),
+            controller.kmem_stat().unwrap_err(),
+        ] {
+            assert_eq!(error.io_error().unwrap().raw_os_error(), Some(libc::EISDIR));
+        }
+
+        let stats = manager.stats().memory;
+        let memory = stats.memory.unwrap();
+        assert_eq!((memory.usage, memory.max_usage), (4096, 6144));
+        assert_eq!((memory.limit, memory.fail_cnt), (8192, 1));
+        assert!(stats.use_hierarchy);
+        assert_eq!(stats.cache, 7);
+        let kernel = stats.kernel_memory.unwrap();
+        assert_eq!((kernel.usage, kernel.max_usage), (5, 6));
+        assert_eq!((kernel.limit, kernel.fail_cnt), (-1, 2));
+
+        fs::write(dir.join("memory.kmem.failcnt"), "bad").unwrap();
+        let stats = manager.stats().memory;
+        assert!(stats.kernel_memory.is_none());
+        assert_eq!(stats.memory.unwrap().usage, 4096);
+        fs::write(dir.join("memory.stat"), "cache bad\n").unwrap();
+        assert!(manager.stats().memory.memory.is_none());
+    }
+
+    #[test]
+    fn test_stats_v2_ignore_unused_memory_controls() {
+        let (_fixture, manager, dir) = memory_limit_fixture(CgroupVersion::V2);
+        for (name, value) in [
+            ("memory.max", "8192"),
+            ("memory.current", "4096"),
+            ("memory.stat", "anon 7\n"),
+            ("memory.swap.max", "max"),
+            ("memory.swap.current", "5"),
+        ] {
+            fs::write(dir.join(name), value).unwrap();
+        }
+        let stats = manager.stats().memory;
+        let memory = stats.memory.unwrap();
+        assert_eq!((memory.usage, memory.limit), (4096, 8192));
+        assert!(stats.kernel_memory.is_none());
+        assert_eq!(stats.memory_swap.unwrap().limit, -1);
+
+        let controller = manager.controller::<MemController>().unwrap();
+        assert!(controller.memory_stat().unwrap_err().is_not_found());
+        fs::write(dir.join("memory.low"), "1024").unwrap();
+        assert_eq!(controller.memory_stat().unwrap().soft_limit_in_bytes, 1024);
+        assert!(controller.get_mem().unwrap_err().is_not_found());
+        fs::write(dir.join("memory.low"), "bad").unwrap();
+        assert_eq!(manager.stats().memory.memory.unwrap().usage, 4096);
+        fs::write(dir.join("memory.max"), "bad").unwrap();
+        let stats = manager.stats().memory;
+        assert!(stats.memory.is_none());
+        assert_eq!(stats.memory_swap.unwrap().usage, 5);
+    }
+
+    #[test]
+    fn test_stats_omit_only_the_failed_controller_samples() {
+        let fixture = crate::tests::topology_fixture(CgroupVersion::V2, "cpu memory");
+        let manager =
+            FsManager::new(fixture.topology.clone(), CgroupPath::new("stats").unwrap()).unwrap();
+        let dir = manager.controller::<MemController>().unwrap().path();
+        fs::create_dir_all(dir).unwrap();
+        let stats = manager.stats();
+        assert!(stats.cpu.cpu_throttling.is_none());
+        assert!(stats.memory.memory.is_none());
+        assert!(stats.memory.memory_swap.is_none());
+
+        fs::write(dir.join("cpu.stat"), "nr_periods 3\n").unwrap();
+        fs::write(dir.join("memory.swap.current"), "7").unwrap();
+        fs::write(dir.join("memory.swap.max"), "max").unwrap();
+        let stats = manager.stats();
+        assert_eq!(stats.cpu.cpu_throttling.unwrap().periods, 3);
+        assert!(stats.memory.memory.is_none());
+        assert_eq!(stats.memory.memory_swap.unwrap().usage, 7);
+    }
+
     #[test]
     fn test_managers_use_the_controller_selected_duplicate_v1_mount() {
         for duplicate_root in ["/", "/delegated"] {
@@ -1882,6 +2086,9 @@ mod tests {
             // Ordinary files verify the write destination, not kernel enforcement.
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join(limit_file), "8192").unwrap();
+            if version == CgroupVersion::V2 {
+                fs::write(path.join("memory.current"), "0").unwrap();
+            }
             let resources = LinuxMemoryBuilder::default().limit(4096).build().unwrap();
             manager.set_memory(&resources).unwrap();
             assert_eq!(fs::read_to_string(path.join(limit_file)).unwrap(), "4096");
@@ -2144,8 +2351,8 @@ mod tests {
             .unwrap();
         run_set_resources(linux_resources, |manager| {
             let controller: &MemController = manager.controller().unwrap();
-            let memory_stat = controller.memory_stat();
-            let memory_swap_stat = controller.memswap();
+            let memory_stat = controller.memory_stat().unwrap();
+            let memory_swap_stat = controller.memswap().unwrap();
 
             assert_eq!(memory_stat.limit_in_bytes, MEMORY_512M);
             assert_eq!(memory_swap_stat.limit_in_bytes, MEMORY_512M);
@@ -2172,8 +2379,8 @@ mod tests {
             .unwrap();
         run_set_resources(linux_resources, |manager| {
             let controller: &MemController = manager.controller().unwrap();
-            let memory_stat = controller.memory_stat();
-            let memory_swap_stat = controller.memswap();
+            let memory_stat = controller.memory_stat().unwrap();
+            let memory_swap_stat = controller.memswap().unwrap();
 
             assert_eq!(memory_stat.limit_in_bytes, MEMORY_512M);
             assert_eq!(memory_swap_stat.limit_in_bytes, MEMORY_512M);
