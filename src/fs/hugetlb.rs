@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
-use crate::fs::{flat_keyed_to_vec, read_u64_from};
+use crate::fs::keyed::required_counter;
+pub use crate::fs::keyed::KeyedParseError;
 
 use crate::fs::{
     ControllIdentifier, ControllerInternal, Controllers, HugePageResources, Resources, Subsystem,
@@ -116,57 +117,44 @@ impl HugeTlbController {
         self.sizes.clone()
     }
 
-    fn failcnt_v2(&self, hugetlb_size: &str) -> Result<u64> {
-        self.open_path(&format!("hugetlb.{}.events", hugetlb_size), false)
-            .and_then(flat_keyed_to_vec)
-            .and_then(|x| {
-                if x.is_empty() {
-                    return Err(Error::from_string(format!(
-                        "get empty from hugetlb.{}.events",
-                        hugetlb_size
-                    )));
-                }
-                Ok(x[0].1 as u64)
-            })
+    fn read_number(&self, size: &str, attribute: &str) -> Result<u64> {
+        self.read_value(&format!("hugetlb.{size}.{attribute}"), str::parse::<u64>)
     }
 
-    /// Check how many times has the limit of `hugetlb_size` hugepages been hit.
+    /// Read the number of allocation failures caused by the hugepage limit.
+    ///
+    /// On v2, read the `max` counter from `hugetlb.<size>.events`. Malformed
+    /// or duplicate records and a missing `max` produce a [`KeyedParseError`]
+    /// inside [`ReadFileError::Parse`].
     pub fn failcnt(&self, hugetlb_size: &str) -> Result<u64> {
         if self.v2 {
-            return self.failcnt_v2(hugetlb_size);
+            self.read_raw_value(&format!("hugetlb.{hugetlb_size}.events"), |input| {
+                required_counter(input, "max")
+            })
+        } else {
+            self.read_number(hugetlb_size, "failcnt")
         }
-        self.open_path(&format!("hugetlb.{}.failcnt", hugetlb_size), false)
-            .and_then(read_u64_from)
     }
 
-    /// Get the limit (in bytes) of how much memory can be backed by hugepages of a certain size
-    /// (`hugetlb_size`).
+    /// Read the numeric byte limit for `hugetlb_size` hugepages.
+    /// The v2 unlimited value `max` has no numeric representation in this
+    /// API and returns [`ErrorKind::ParseError`].
     pub fn limit_in_bytes(&self, hugetlb_size: &str) -> Result<u64> {
-        let mut file_name = format!("hugetlb.{}.limit_in_bytes", hugetlb_size);
-        if self.v2 {
-            file_name = format!("hugetlb.{}.max", hugetlb_size);
-        }
-        self.open_path(&file_name, false).and_then(read_u64_from)
+        let attribute = if self.v2 { "max" } else { "limit_in_bytes" };
+        self.read_number(hugetlb_size, attribute)
     }
 
     /// Get the current usage of memory that is backed by hugepages of a certain size
     /// (`hugetlb_size`).
     pub fn usage_in_bytes(&self, hugetlb_size: &str) -> Result<u64> {
-        let mut file = format!("hugetlb.{}.usage_in_bytes", hugetlb_size);
-        if self.v2 {
-            file = format!("hugetlb.{}.current", hugetlb_size);
-        }
-        self.open_path(&file, false).and_then(read_u64_from)
+        let attribute = if self.v2 { "current" } else { "usage_in_bytes" };
+        self.read_number(hugetlb_size, attribute)
     }
 
-    /// Get the maximum observed usage of memory that is backed by hugepages of a certain size
-    /// (`hugetlb_size`).
+    /// Read the v1 peak usage in bytes. A missing `max_usage_in_bytes`
+    /// file, including on v2, propagates as a read error.
     pub fn max_usage_in_bytes(&self, hugetlb_size: &str) -> Result<u64> {
-        self.open_path(
-            &format!("hugetlb.{}.max_usage_in_bytes", hugetlb_size),
-            false,
-        )
-        .and_then(read_u64_from)
+        self.read_number(hugetlb_size, "max_usage_in_bytes")
     }
 
     /// Set the limit (in bytes) of how much memory can be backed by hugepages of a certain size
@@ -317,6 +305,117 @@ fn custom_size(mut size: f64, base: f64, m: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::keyed::keyed_error;
+    use crate::tests::TestDir;
+    use std::error::Error as _;
+
+    fn fixture(v2: bool) -> (TestDir, HugeTlbController) {
+        let dir = TestDir::new("hugetlb");
+        let controller =
+            HugeTlbController::new_with_hugepages(dir.to_path_buf(), dir.to_path_buf(), v2, &dir);
+        (dir, controller)
+    }
+
+    #[test]
+    fn numeric_readers_preserve_file_and_parse_errors() {
+        type Reader = fn(&HugeTlbController, &str) -> Result<u64>;
+        let readers: [(bool, &str, Reader); 6] = [
+            (false, "failcnt", HugeTlbController::failcnt),
+            (false, "limit_in_bytes", HugeTlbController::limit_in_bytes),
+            (false, "usage_in_bytes", HugeTlbController::usage_in_bytes),
+            (
+                false,
+                "max_usage_in_bytes",
+                HugeTlbController::max_usage_in_bytes,
+            ),
+            (true, "max", HugeTlbController::limit_in_bytes),
+            (true, "current", HugeTlbController::usage_in_bytes),
+        ];
+        for (v2, suffix, read) in readers {
+            let (dir, controller) = fixture(v2);
+            let target = dir.join(format!("hugetlb.2MB.{suffix}"));
+            let error = read(&controller, "2MB").unwrap_err();
+            assert!(
+                matches!(error.source().unwrap().downcast_ref::<ReadFileError>(),
+                Some(ReadFileError::Open { path, cause })
+                    if path == &target && cause.raw_os_error() == Some(libc::ENOENT))
+            );
+
+            fs::write(&target, " 42\n").unwrap();
+            assert_eq!(read(&controller, "2MB").unwrap(), 42);
+            let raw = if suffix == "max" { "max\n" } else { " -1\n" };
+            fs::write(&target, raw).unwrap();
+            let error = read(&controller, "2MB").unwrap_err();
+            assert_eq!(error.kind(), &ParseError);
+            assert!(
+                matches!(error.source().unwrap().downcast_ref::<ReadFileError>(),
+                Some(ReadFileError::Parse { path, input, cause })
+                    if path == &target && input == raw && cause.is::<std::num::ParseIntError>())
+            );
+        }
+    }
+
+    #[test]
+    fn v2_failcnt_reads_max_by_name_and_checks_every_record() {
+        let (dir, controller) = fixture(true);
+        let events = dir.join("hugetlb.1GB.events");
+        fs::write(&events, "other 7\nmax\t18446744073709551615\n").unwrap();
+        assert_eq!(controller.failcnt("1GB").unwrap(), u64::MAX);
+
+        for (raw, line, rule) in [
+            ("", 1, "counter"),
+            ("other 1\n", 2, "max"),
+            ("max -1\n", 1, "unsigned"),
+            ("max 18446744073709551616\n", 1, "unsigned"),
+            ("max 1\nmax 2\n", 2, "duplicate"),
+            ("max 0\n  other bad  \n", 2, "unsigned"),
+            ("max 0\nother 1 extra\n", 2, "exactly"),
+            ("\nmax 0\n", 1, "exactly"),
+        ] {
+            fs::write(&events, raw).unwrap();
+            let error = controller.failcnt("1GB").unwrap_err();
+            let record = keyed_error(&error, &events, raw);
+            assert_eq!(record.line, line);
+            assert_eq!(record.input, raw.lines().nth(line - 1).unwrap_or_default());
+            assert!(record.rule.contains(rule), "{:?}", record);
+            assert_eq!(record.cause.is_some(), rule == "unsigned");
+        }
+    }
+
+    #[test]
+    fn v2_missing_or_unreadable_counters_do_not_default_to_zero() {
+        let (dir, controller) = fixture(true);
+        let events = dir.join("hugetlb.2MB.events");
+        assert!(controller.failcnt("2MB").unwrap_err().is_not_found());
+        assert!(controller
+            .max_usage_in_bytes("2MB")
+            .unwrap_err()
+            .is_not_found());
+
+        fs::create_dir(&events).unwrap();
+        let error = controller.failcnt("2MB").unwrap_err();
+        assert!(
+            matches!(error.source().unwrap().downcast_ref::<ReadFileError>(),
+            Some(ReadFileError::Read { path, cause })
+                if path == &events && cause.raw_os_error() == Some(libc::EISDIR))
+        );
+    }
+
+    #[test]
+    fn page_size_cannot_select_a_path() {
+        let (_dir, controller) = fixture(true);
+        for error in [
+            controller.usage_in_bytes("2MB/child").unwrap_err(),
+            controller.failcnt("2MB/child").unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), &InvalidPath);
+            assert!(
+                matches!(error.source().unwrap().downcast_ref::<AttributeNameError>(),
+                Some(AttributeNameError::PathSeparator { input, .. })
+                    if input.starts_with("hugetlb.2MB/child."))
+            );
+        }
+    }
 
     #[test]
     fn test_binary_size_valid() {

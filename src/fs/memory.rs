@@ -17,6 +17,8 @@ use std::sync::mpsc::Receiver;
 use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
 use crate::fs::events;
+pub use crate::fs::keyed::KeyedParseError;
+use crate::fs::keyed::{missing_key, parse_counters, records, required_counter, Parsed};
 use crate::fs::{optional_read, parse_max_value};
 use crate::stats::MemoryStats;
 
@@ -69,78 +71,6 @@ pub struct OomControl {
     pub under_oom: bool,
     /// How many tasks were killed by the OOM killer so far.
     pub oom_kill: u64,
-}
-
-/// A malformed record in a keyed memory controller file. The reading layer
-/// retains the file path and full original text in [`ReadFileError::Parse`].
-#[derive(Debug, thiserror::Error)]
-#[error("line {line}, {rule}, got {input:?}")]
-#[non_exhaustive]
-pub struct KeyedParseError {
-    /// One-based record number. A missing key points just past the last record.
-    pub line: usize,
-    /// Original line without its terminator, or empty at end of input.
-    pub input: String,
-    /// The format constraint that failed, including the key when relevant.
-    pub rule: String,
-    /// The original conversion error for malformed numbers.
-    #[source]
-    pub cause: Option<std::num::ParseIntError>,
-}
-
-type Parsed<T> = std::result::Result<T, KeyedParseError>;
-
-#[derive(Clone, Copy)]
-struct Record<'a> {
-    line: usize,
-    input: &'a str,
-}
-
-impl<'a> Record<'a> {
-    fn invalid(self, rule: impl Into<String>) -> KeyedParseError {
-        KeyedParseError {
-            line: self.line,
-            input: self.input.to_owned(),
-            rule: rule.into(),
-            cause: None,
-        }
-    }
-
-    fn number<T>(self, text: &str, rule: &'static str) -> Parsed<T>
-    where
-        T: std::str::FromStr<Err = std::num::ParseIntError>,
-    {
-        text.parse().map_err(|cause| KeyedParseError {
-            cause: Some(cause),
-            ..self.invalid(rule)
-        })
-    }
-
-    fn counter(self) -> Parsed<(&'a str, u64)> {
-        let mut fields = self.input.split_whitespace();
-        match (fields.next(), fields.next(), fields.next()) {
-            (Some(key), Some(value), None) => Ok((
-                key,
-                self.number(value, "expected an unsigned 64-bit counter")?,
-            )),
-            _ => Err(self.invalid("expected exactly one key and one counter")),
-        }
-    }
-}
-
-fn records(input: &str) -> impl Iterator<Item = Record<'_>> {
-    input.lines().enumerate().map(|(index, input)| Record {
-        line: index + 1,
-        input,
-    })
-}
-
-fn missing_key(input: &str, key: &str) -> KeyedParseError {
-    Record {
-        line: input.lines().count() + 1,
-        input: "",
-    }
-    .invalid(format!("missing required key {key:?}"))
 }
 
 fn parse_oom_control(input: &str) -> Parsed<OomControl> {
@@ -350,29 +280,6 @@ pub struct MemoryStat {
     pub total_active_file: u64,
     pub total_unevictable: u64,
     pub raw: HashMap<String, u64>,
-}
-
-// Kernels may add keys. Validate the entire file even when a caller
-// consumes only one counter, so a malformed suffix cannot be lost.
-fn parse_counters(input: &str) -> Parsed<HashMap<String, u64>> {
-    let mut raw = HashMap::new();
-    for record in records(input) {
-        let (key, value) = record.counter()?;
-        if raw.insert(key.to_owned(), value).is_some() {
-            return Err(record.invalid(format!("duplicate key {key:?}")));
-        }
-    }
-    if raw.is_empty() {
-        return Err(Record { line: 1, input }.invalid("expected at least one counter"));
-    }
-    Ok(raw)
-}
-
-fn parse_swap_events(input: &str) -> Parsed<u64> {
-    parse_counters(input)?
-        .get("fail")
-        .copied()
-        .ok_or_else(|| missing_key(input, "fail"))
 }
 
 fn parse_memory_stat(input: &str) -> Parsed<MemoryStat> {
@@ -849,7 +756,9 @@ impl MemController {
         let usage = reader
             .optional_at_v2_root(self.read_value("memory.swap.current", str::parse::<u64>))?;
         Ok(MemSwap {
-            fail_cnt: optional_read(self.read_raw_value("memory.swap.events", parse_swap_events))?,
+            fail_cnt: optional_read(self.read_raw_value("memory.swap.events", |input| {
+                required_counter(input, "fail")
+            }))?,
             limit_in_bytes: limit.unwrap_or(MaxValue::Max).to_i64(),
             usage_in_bytes: usage.unwrap_or(0),
             max_usage_in_bytes: optional_read(
@@ -1039,16 +948,17 @@ impl<'a> From<&'a Subsystem> for &'a MemController {
 
 #[cfg(test)]
 mod tests {
-    use crate::fs::error::{Error, ErrorKind, ReadFileError, WriteFileError};
+    use crate::fs::error::{ErrorKind, ReadFileError, WriteFileError};
+    use crate::fs::keyed::keyed_error;
     use crate::fs::memory::{
-        parse_memory_stat, parse_numa_stat, parse_oom_control, InvalidMemoryLimits,
-        KeyedParseError, MemController, MemoryStat, NumaStat, OomControl,
+        parse_memory_stat, parse_numa_stat, parse_oom_control, InvalidMemoryLimits, MemController,
+        MemoryStat, NumaStat, OomControl,
     };
     use crate::fs::{Controller, Resources};
     use crate::tests::TestDir;
     use std::error::Error as _;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     fn memory_fixture(
         version: crate::core::CgroupVersion,
@@ -1810,21 +1720,6 @@ total_unevictable 81920
             fs::read_to_string(dir.join("memory.swap.max")).unwrap(),
             "0"
         );
-    }
-
-    fn keyed_error<'a>(error: &'a Error, target: &Path, raw: &str) -> &'a KeyedParseError {
-        assert_eq!(error.kind(), &ErrorKind::ParseError);
-        let context = error
-            .source()
-            .unwrap()
-            .downcast_ref::<ReadFileError>()
-            .unwrap();
-        let ReadFileError::Parse { path, input, cause } = context else {
-            panic!("expected a parse error, got {:?}", context);
-        };
-        assert_eq!(path, target);
-        assert_eq!(input, raw);
-        cause.downcast_ref().unwrap()
     }
 
     #[test]

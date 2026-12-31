@@ -83,6 +83,11 @@ cg.delete();
   `ReadFileError` identifies the file and `KeyedParseError`
   identifies the malformed memory record. On v2, `memory_stat()?.swappiness`
   is now zero. Read swap bytes from `memswap()?.usage_in_bytes`.
+- `HugeTlbController` readers keep `Result<u64>`. On v2, `failcnt()` now
+  requires the `max` counter in `hugetlb.<size>.events` and rejects malformed
+  or duplicate records. In 0.5.1 it used the first parseable value. Pass a
+  page size such as `2MB` without path separators or NUL bytes. Inspect
+  `ReadFileError` for the path and underlying I/O or parse error.
 - `MemController::get_mem()` keeps its `Result<SetMemory>` signature. It now
   reports I/O and parse errors that 0.5.1 replaced with defaults. Call it
   only on v2 and handle `None` for controls absent at the hierarchy root.

@@ -35,6 +35,7 @@ pub mod events;
 pub mod freezer;
 pub mod hierarchies;
 pub mod hugetlb;
+mod keyed;
 pub mod memory;
 pub mod net_cls;
 pub mod net_prio;
@@ -207,6 +208,7 @@ mod sealed {
         where
             E: 'static + Send + Sync + std::error::Error,
         {
+            validate_attribute_name(name, "ControllerInternal::read_raw_value")?;
             let path = self.get_path().join(name);
             let mut file = File::open(&path).map_err(|cause| {
                 Error::with_cause(
