@@ -81,8 +81,16 @@ cg.delete();
   `memory.stat`, `memory.numa_stat`, or `memory.oom_control` now fails the
   entire `memory_stat()` read. Use `?` or handle errors explicitly.
   `ReadFileError` identifies the file and `KeyedParseError`
-  identifies the malformed memory record. On v2, `memory_stat()?.swappiness`
-  is now zero. Read swap bytes from `memswap()?.usage_in_bytes`.
+  identifies the malformed memory record.
+- `Memory::swappiness` and the `usage_in_bytes` and `max_usage_in_bytes`
+  fields of `Memory` and `MemSwap` changed from `u64` in 0.5.1 to
+  `Option<u64>`. The same change applies to `usage` and `max_usage` in OCI
+  `MemoryStats`. Handle `None` for a missing v2 root usage counter, a
+  missing v2 peak counter or unavailable swappiness. `Some(0)` means a
+  measured zero. With Serde, `Memory` and `MemSwap` encode these cases as
+  JSON `null` and `0`. On v2, swappiness is always `None`. Use
+  `memswap()?.usage_in_bytes` for the swap bytes that 0.5.1 reported in
+  `swappiness`.
 - `HugeTlbController` readers keep `Result<u64>`. On v2, `failcnt()` now
   requires the `max` counter in `hugetlb.<size>.events` and rejects malformed
   or duplicate records. In 0.5.1 it used the first parseable value. Pass a
@@ -91,8 +99,8 @@ cg.delete();
 - `MemController::get_mem()` keeps its `Result<SetMemory>` signature. It now
   reports I/O and parse errors that 0.5.1 replaced with defaults. Call it
   only on v2 and handle `None` for controls absent at the hierarchy root.
-  At that root, `memory_stat()` still requires `memory.stat`. A missing
-  usage counter yields `0` and a missing hard limit yields `-1` (unlimited).
+  At that root, `memory_stat()` still requires `memory.stat` and reports
+  a missing hard limit as `-1` (unlimited).
 - OCI `FsManager` memory updates now propagate failures reading the v1 hard
   limit for write ordering or v2 usage for limit checks. In 0.5.1, a failed
   read could be treated as zero. Resolve the read error before retrying.

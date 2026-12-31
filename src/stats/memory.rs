@@ -52,19 +52,19 @@ pub struct MemoryCgroupStats {
     pub total_unevictable: u64,
 }
 
+/// A successful memory, swap or kernel memory sample. A missing optional
+/// counter leaves the sample available. A failed required read omits the
+/// entire sample from [`MemoryCgroupStats`].
 #[derive(Debug, Default)]
 pub struct MemoryStats {
-    /// Memory [swap] usage, read from `memory[.memsw].usage_in_bytes` in
-    /// cgroups v1 and `memory[.swap].current` in cgroups v2.
-    pub usage: u64,
-    /// Maximum memory [swap] usage observed by cgroups, read from
-    /// `memory[.memsw].max_usage_in_bytes` in cgroups v1 and
-    /// `memory[.swap].peak` in cgroups v2.
-    pub max_usage: u64,
-    /// Memory [swap] limit, read from `memory[.memsw].limit_in_bytes` in
+    /// Current usage in bytes, or `None` when the v2 root lacks the current counter.
+    pub usage: Option<u64>,
+    /// Peak usage in bytes, or `None` when the v2 peak counter is unavailable.
+    pub max_usage: Option<u64>,
+    /// Memory or swap limit, read from `memory[.memsw].limit_in_bytes` in
     /// cgroups v1 and `memory[.swap].max` in cgroups v2.
     pub limit: i64,
-    /// Failure count, read from `memory[.memsw].failcnt`. Only available in
-    /// cgroups v1.
+    /// Failure count from a v1 `failcnt` file or v2 `memory.swap.events`.
+    /// Zero for v2 memory and when the swap events file is absent.
     pub fail_cnt: u64,
 }
