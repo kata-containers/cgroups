@@ -333,10 +333,10 @@ pub struct MemSwap {
     pub fail_cnt: u64,
     /// Limit in bytes. On v2, `-1` means unlimited.
     pub limit_in_bytes: i64,
-    /// Current usage in bytes. At the v2 root, zero can mean the counter is absent.
-    pub usage_in_bytes: u64,
-    /// Peak usage in bytes, or zero when the v2 peak counter is absent.
-    pub max_usage_in_bytes: u64,
+    /// Current usage in bytes, or `None` if the v2 root lacks `memory.swap.current`.
+    pub usage_in_bytes: Option<u64>,
+    /// Peak usage in bytes, or `None` if v2 lacks `memory.swap.peak`.
+    pub max_usage_in_bytes: Option<u64>,
 }
 
 /// State of and statistics gathered by the kernel about the memory usage of the control group's
@@ -348,10 +348,10 @@ pub struct Memory {
     pub fail_cnt: u64,
     /// The limit in bytes of the memory usage of the control group's tasks.
     pub limit_in_bytes: i64,
-    /// Current memory usage in bytes. At the v2 root, zero can mean the counter is absent.
-    pub usage_in_bytes: u64,
-    /// The maximum observed usage of memory by the control group's tasks.
-    pub max_usage_in_bytes: u64,
+    /// Current usage in bytes, or `None` if the v2 root lacks `memory.current`.
+    pub usage_in_bytes: Option<u64>,
+    /// Peak usage in bytes, or `None` if v2 lacks `memory.peak`.
+    pub max_usage_in_bytes: Option<u64>,
     /// Whether moving charges at immigrate is allowed.
     pub move_charge_at_immigrate: u64,
     /// Contains various statistics about the NUMA locality of the control group's tasks.
@@ -373,10 +373,9 @@ pub struct Memory {
     /// Contains a wide array of statistics about the memory usage of the tasks in the control
     /// group.
     pub stat: MemoryStat,
-    /// Per-cgroup swappiness on v1. On v2, [`MemController::memory_stat`]
-    /// returns zero because that setting is unavailable. Read swap usage in
-    /// bytes through [`MemController::memswap`] instead.
-    pub swappiness: u64,
+    /// Per-cgroup swappiness, or `None` on v2 or when v1 lacks `memory.swappiness`.
+    /// Read swap usage in bytes through [`MemController::memswap`].
+    pub swappiness: Option<u64>,
     /// If set, then under OOM conditions, the kernel will try to reclaim memory from the children
     /// of the offending process too. By default, this is not allowed.
     pub use_hierarchy: u64,
@@ -451,10 +450,8 @@ impl MemoryReader<'_> {
         let (totals, use_hierarchy) = if controller.v2 {
             let totals = MemoryStats {
                 limit: self.limit("memory.max")?.unwrap_or(MaxValue::Max).to_i64(),
-                usage: self
-                    .optional_at_v2_root(controller.usage_in_bytes_v2())?
-                    .unwrap_or(0),
-                max_usage: optional_read(controller.read_value("memory.peak", str::parse::<u64>))?,
+                usage: self.optional_at_v2_root(controller.usage_in_bytes_v2())?,
+                max_usage: controller.optional_counter("memory.peak")?,
                 fail_cnt: 0,
             };
             (totals, 0)
@@ -462,8 +459,10 @@ impl MemoryReader<'_> {
             let totals = MemoryStats {
                 fail_cnt: controller.read_value("memory.failcnt", str::parse::<u64>)?,
                 limit: controller.limit_in_bytes_v1()?,
-                usage: controller.read_value("memory.usage_in_bytes", str::parse::<u64>)?,
-                max_usage: controller.read_value("memory.max_usage_in_bytes", str::parse::<u64>)?,
+                usage: Some(controller.read_value("memory.usage_in_bytes", str::parse::<u64>)?),
+                max_usage: Some(
+                    controller.read_value("memory.max_usage_in_bytes", str::parse::<u64>)?,
+                ),
             };
             (
                 totals,
@@ -486,6 +485,14 @@ pub(crate) struct MemoryCounters {
     pub totals: MemoryStats,
     pub use_hierarchy: u64,
     pub stat: MemoryStat,
+}
+
+// Both v1 kmem usage counters are required. The manager does not need slabinfo.
+pub(crate) struct KmemCounters {
+    pub usage: u64,
+    pub max_usage: u64,
+    pub limit: i64,
+    pub fail_cnt: u64,
 }
 
 impl MemoryResources {
@@ -626,6 +633,10 @@ impl MemController {
         self.read_value("memory.current", str::parse::<u64>)
     }
 
+    fn optional_counter(&self, name: &str) -> Result<Option<u64>> {
+        optional_read(self.read_value(name, str::parse::<u64>).map(Some))
+    }
+
     fn reader(&self) -> MemoryReader<'_> {
         MemoryReader {
             controller: self,
@@ -657,16 +668,15 @@ impl MemController {
 
     /// Read memory statistics, retaining [`ReadFileError`] context on failure.
     /// Keyed file errors include a [`KeyedParseError`] as the parser source.
-    /// On v2, `swappiness` is always zero and swap usage is read separately
-    /// by [`Self::memswap`]. Missing v2 peak or v1 NUMA, move-charge
-    /// and swappiness files default only on `ENOENT`.
+    /// On v2, `swappiness` is always `None`. Read swap usage via [`Self::memswap`].
+    /// Missing v2 peak and v1 swappiness files yield `None` only on `ENOENT`.
+    /// Missing v1 NUMA and move-charge files retain their defaults.
     ///
     /// At the v2 hierarchy root, `memory.stat` remains required. Missing
     /// `memory.max` means unlimited (`-1`), missing `memory.low` means zero
-    /// protection, and `0` for a missing `memory.current` indicates that the
-    /// kernel exposes no usage counter. Children require `memory.current`,
-    /// `memory.max` and `memory.low`. Only [`Self::get_mem`] reads `memory.high`
-    /// and `memory.min`.
+    /// protection, and missing `memory.current` yields `None` for usage.
+    /// Children require `memory.current`, `memory.max` and `memory.low`.
+    /// Only [`Self::get_mem`] reads `memory.high` and `memory.min`.
     pub fn memory_stat(&self) -> Result<Memory> {
         let mut reader = self.reader();
         let soft_limit_in_bytes = if self.v2 {
@@ -696,15 +706,15 @@ impl MemController {
             optional_read(self.read_value("memory.move_charge_at_immigrate", str::parse::<u64>))?;
         memory.numa_stat = optional_read(self.read_raw_value("memory.numa_stat", parse_numa_stat))?;
         memory.oom_control = self.read_raw_value("memory.oom_control", parse_oom_control)?;
-        memory.swappiness = optional_read(self.read_value("memory.swappiness", str::parse::<u64>))?;
+        memory.swappiness = self.optional_counter("memory.swappiness")?;
         Ok(memory)
     }
 
-    pub(crate) fn kmem_counters(&self) -> Result<MemoryStats> {
+    pub(crate) fn kmem_counters(&self) -> Result<KmemCounters> {
         if self.v2 {
             return Err(Error::new(CgroupVersion));
         }
-        Ok(MemoryStats {
+        Ok(KmemCounters {
             fail_cnt: self.read_value("memory.kmem.failcnt", str::parse::<u64>)?,
             limit: match self.read_value("memory.kmem.limit_in_bytes", str::parse::<i64>) {
                 Err(error) if error.is_not_found() => -1,
@@ -743,10 +753,11 @@ impl MemController {
         })
     }
 
-    /// Read v2 swap statistics. Missing events and peak files default to
-    /// zero. If `memory.swap.events` exists, it must contain a `fail` counter.
+    /// Read v2 swap statistics. A missing peak file yields `None`.
+    /// If `memory.swap.events` exists, it must contain a `fail` counter.
+    /// A missing events file yields a failure count of zero.
     /// At the v2 root, a missing swap limit means unlimited (`-1`) and
-    /// missing usage is reported as zero. Both require a valid `memory.stat`.
+    /// missing usage yields `None`. Both require a valid `memory.stat`.
     pub fn memswap_v2(&self) -> Result<MemSwap> {
         if !self.v2 {
             return Err(Error::new(CgroupVersion));
@@ -760,10 +771,8 @@ impl MemController {
                 required_counter(input, "fail")
             }))?,
             limit_in_bytes: limit.unwrap_or(MaxValue::Max).to_i64(),
-            usage_in_bytes: usage.unwrap_or(0),
-            max_usage_in_bytes: optional_read(
-                self.read_value("memory.swap.peak", str::parse::<u64>),
-            )?,
+            usage_in_bytes: usage,
+            max_usage_in_bytes: self.optional_counter("memory.swap.peak")?,
         })
     }
 
@@ -775,9 +784,12 @@ impl MemController {
         Ok(MemSwap {
             fail_cnt: self.read_value("memory.memsw.failcnt", str::parse::<u64>)?,
             limit_in_bytes: self.read_value("memory.memsw.limit_in_bytes", str::parse::<i64>)?,
-            usage_in_bytes: self.read_value("memory.memsw.usage_in_bytes", str::parse::<u64>)?,
-            max_usage_in_bytes: self
-                .read_value("memory.memsw.max_usage_in_bytes", str::parse::<u64>)?,
+            usage_in_bytes: Some(
+                self.read_value("memory.memsw.usage_in_bytes", str::parse::<u64>)?,
+            ),
+            max_usage_in_bytes: Some(
+                self.read_value("memory.memsw.max_usage_in_bytes", str::parse::<u64>)?,
+            ),
         })
     }
 
@@ -1427,21 +1439,23 @@ total_unevictable 81920
         assert_eq!(stats.stat.raw["anon"], 1024);
         assert_eq!(stats.limit_in_bytes, -1);
         assert_eq!(stats.soft_limit_in_bytes, 0);
-        assert_eq!(stats.usage_in_bytes, 0);
+        assert_eq!(stats.usage_in_bytes, None);
         let swap = controller.memswap().unwrap();
         assert_eq!(swap.limit_in_bytes, -1);
-        assert_eq!(swap.usage_in_bytes, 0);
+        assert_eq!(swap.usage_in_bytes, None);
 
         // A mounted subtree can expose real values at its visible root.
         fs::write(path.join("memory.max"), "8192\n").unwrap();
         fs::write(path.join("memory.current"), "4096\n").unwrap();
+        fs::write(path.join("memory.swap.current"), "0\n").unwrap();
         assert_eq!(
             controller.get_mem().unwrap().max,
             Some(MaxValue::Value(8192))
         );
         let stats = controller.memory_stat().unwrap();
         assert_eq!(stats.limit_in_bytes, 8192);
-        assert_eq!(stats.usage_in_bytes, 4096);
+        assert_eq!(stats.usage_in_bytes, Some(4096));
+        assert_eq!(controller.memswap().unwrap().usage_in_bytes, Some(0));
     }
 
     #[test]
@@ -1455,6 +1469,9 @@ total_unevictable 81920
             "memory.max",
             "memory.min",
             "memory.current",
+            "memory.peak",
+            "memory.swap.current",
+            "memory.swap.peak",
         ] {
             let path = dir.join(name);
             fs::write(&path, "bad\n").unwrap();
@@ -1463,6 +1480,7 @@ total_unevictable 81920
                     controller.memory_stat().unwrap();
                     controller.get_mem().unwrap_err()
                 }
+                "memory.swap.current" | "memory.swap.peak" => controller.memswap().unwrap_err(),
                 _ => controller.memory_stat().unwrap_err(),
             };
             assert_eq!(read_error().kind(), &ErrorKind::ParseError);
@@ -1527,7 +1545,7 @@ total_unevictable 81920
             }
             fs::write(path, "0\n").unwrap();
         }
-        controller.memory_stat().unwrap();
+        assert_eq!(controller.memory_stat().unwrap().usage_in_bytes, Some(0));
         for name in swap {
             fs::remove_file(dir.join(name)).unwrap();
             let error = controller.memswap().unwrap_err();
@@ -1538,11 +1556,11 @@ total_unevictable 81920
             );
             fs::write(dir.join(name), "0\n").unwrap();
         }
-        controller.memswap().unwrap();
+        assert_eq!(controller.memswap().unwrap().usage_in_bytes, Some(0));
     }
 
     #[test]
-    fn test_memory_v2_defaults_only_missing_optional_files() {
+    fn test_memory_v2_distinguishes_missing_counters_from_zero() {
         let fixture = TestDir::new("memory-stat");
         let path = fixture.path().to_path_buf();
         for (file, value) in [
@@ -1558,23 +1576,27 @@ total_unevictable 81920
         let controller = MemController::new(path.clone(), path.clone(), true);
 
         let stats = controller.memory_stat().unwrap();
-        assert_eq!(stats.usage_in_bytes, 42);
-        assert_eq!(stats.max_usage_in_bytes, 0);
-        assert_eq!(stats.swappiness, 0);
+        assert_eq!(stats.usage_in_bytes, Some(42));
+        assert_eq!(stats.max_usage_in_bytes, None);
+        assert_eq!(stats.swappiness, None);
 
         fs::write(path.join("memory.swap.current"), "8192").unwrap();
-        assert_eq!(controller.memory_stat().unwrap().swappiness, 0);
+        assert_eq!(controller.memory_stat().unwrap().swappiness, None);
         fs::write(path.join("memory.swap.max"), "max").unwrap();
-        assert_eq!(controller.memswap().unwrap().usage_in_bytes, 8192);
+        let swap = controller.memswap().unwrap();
+        assert_eq!(swap.usage_in_bytes, Some(8192));
+        assert_eq!(swap.max_usage_in_bytes, None);
+        for peak in [0, 16384] {
+            fs::write(path.join("memory.peak"), peak.to_string()).unwrap();
+            fs::write(path.join("memory.swap.peak"), peak.to_string()).unwrap();
+            assert_eq!(
+                controller.memory_stat().unwrap().max_usage_in_bytes,
+                Some(peak)
+            );
+            assert_eq!(controller.memswap().unwrap().max_usage_in_bytes, Some(peak));
+        }
         fs::write(path.join("memory.swap.current"), "malformed").unwrap();
-        assert_eq!(controller.memory_stat().unwrap().swappiness, 0);
-
-        fs::write(path.join("memory.peak"), "invalid\n").unwrap();
-        assert_eq!(
-            controller.memory_stat().unwrap_err().kind(),
-            &ErrorKind::ParseError
-        );
-        fs::remove_file(path.join("memory.peak")).unwrap();
+        assert_eq!(controller.memory_stat().unwrap().swappiness, None);
 
         fs::write(path.join("memory.max"), "invalid\n").unwrap();
         assert_eq!(
@@ -1584,7 +1606,7 @@ total_unevictable 81920
     }
 
     #[test]
-    fn test_memory_v1_propagates_parser_errors() {
+    fn test_memory_v1_optional_swappiness_and_parser_errors() {
         let fixture = TestDir::new("memory-stat-v1");
         let path = fixture.path().to_path_buf();
         for (file, value) in [
@@ -1601,7 +1623,29 @@ total_unevictable 81920
             fs::write(path.join(file), value).unwrap();
         }
         let controller = MemController::new(path.clone(), path.clone(), false);
-        controller.memory_stat().unwrap();
+        let stats = controller.memory_stat().unwrap();
+        assert_eq!(stats.usage_in_bytes, Some(0));
+        assert_eq!(stats.max_usage_in_bytes, Some(0));
+        assert_eq!(stats.swappiness, None);
+        for name in ["memory.usage_in_bytes", "memory.max_usage_in_bytes"] {
+            fs::remove_file(path.join(name)).unwrap();
+            assert!(controller.memory_stat().unwrap_err().is_not_found());
+            fs::write(path.join(name), "0\n").unwrap();
+        }
+
+        let swappiness = path.join("memory.swappiness");
+        fs::write(&swappiness, "0\n").unwrap();
+        assert_eq!(controller.memory_stat().unwrap().swappiness, Some(0));
+        fs::write(&swappiness, "bad\n").unwrap();
+        assert_eq!(
+            controller.memory_stat().unwrap_err().kind(),
+            &ErrorKind::ParseError
+        );
+        fs::remove_file(&swappiness).unwrap();
+        fs::create_dir(&swappiness).unwrap();
+        let error = controller.memory_stat().unwrap_err();
+        assert_eq!(error.io_error().unwrap().raw_os_error(), Some(libc::EISDIR));
+        fs::remove_dir(swappiness).unwrap();
 
         for (file, malformed, valid, line) in [
             (
@@ -1723,6 +1767,22 @@ total_unevictable 81920
     }
 
     #[test]
+    fn v1_memswap_requires_both_usage_counters() {
+        let dir = TestDir::new("memory-memsw");
+        let controller = MemController::new(dir.to_path_buf(), dir.to_path_buf(), false);
+        fs::write(dir.join("memory.memsw.failcnt"), "0").unwrap();
+        fs::write(dir.join("memory.memsw.limit_in_bytes"), "-1").unwrap();
+        fs::write(dir.join("memory.memsw.usage_in_bytes"), "0").unwrap();
+        assert!(controller.memswap().unwrap_err().is_not_found());
+        fs::write(dir.join("memory.memsw.max_usage_in_bytes"), "4096").unwrap();
+        let swap = controller.memswap().unwrap();
+        assert_eq!(swap.usage_in_bytes, Some(0));
+        assert_eq!(swap.max_usage_in_bytes, Some(4096));
+        fs::remove_file(dir.join("memory.memsw.usage_in_bytes")).unwrap();
+        assert!(controller.memswap().unwrap_err().is_not_found());
+    }
+
+    #[test]
     fn swap_events_require_complete_unsigned_records() {
         let dir = TestDir::new("memory-swap-events");
         let controller = MemController::new(dir.to_path_buf(), dir.to_path_buf(), true);
@@ -1731,8 +1791,8 @@ total_unevictable 81920
         fs::write(dir.join("memory.swap.current"), "4096\n").unwrap();
         let stats = controller.memswap().unwrap();
         assert_eq!(stats.fail_cnt, 0);
-        assert_eq!(stats.max_usage_in_bytes, 0);
-        assert_eq!(stats.usage_in_bytes, 4096);
+        assert_eq!(stats.max_usage_in_bytes, None);
+        assert_eq!(stats.usage_in_bytes, Some(4096));
         assert_eq!(stats.limit_in_bytes, -1);
 
         for (raw, line, rule) in [

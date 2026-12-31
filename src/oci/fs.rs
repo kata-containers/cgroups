@@ -655,7 +655,12 @@ impl FsManager {
                 limit: swap.limit_in_bytes,
                 fail_cnt: swap.fail_cnt,
             }),
-            kernel_memory: controller.kmem_counters().ok(),
+            kernel_memory: controller.kmem_counters().ok().map(|kmem| MemoryStats {
+                usage: Some(kmem.usage),
+                max_usage: Some(kmem.max_usage),
+                limit: kmem.limit,
+                fail_cnt: kmem.fail_cnt,
+            }),
             ..Default::default()
         };
 
@@ -1833,18 +1838,18 @@ mod tests {
 
         let stats = manager.stats().memory;
         let memory = stats.memory.unwrap();
-        assert_eq!((memory.usage, memory.max_usage), (4096, 6144));
+        assert_eq!((memory.usage, memory.max_usage), (Some(4096), Some(6144)));
         assert_eq!((memory.limit, memory.fail_cnt), (8192, 1));
         assert!(stats.use_hierarchy);
         assert_eq!(stats.cache, 7);
         let kernel = stats.kernel_memory.unwrap();
-        assert_eq!((kernel.usage, kernel.max_usage), (5, 6));
+        assert_eq!((kernel.usage, kernel.max_usage), (Some(5), Some(6)));
         assert_eq!((kernel.limit, kernel.fail_cnt), (-1, 2));
 
         fs::write(dir.join("memory.kmem.failcnt"), "bad").unwrap();
         let stats = manager.stats().memory;
         assert!(stats.kernel_memory.is_none());
-        assert_eq!(stats.memory.unwrap().usage, 4096);
+        assert_eq!(stats.memory.unwrap().usage, Some(4096));
         fs::write(dir.join("memory.stat"), "cache bad\n").unwrap();
         assert!(manager.stats().memory.memory.is_none());
     }
@@ -1863,7 +1868,8 @@ mod tests {
         }
         let stats = manager.stats().memory;
         let memory = stats.memory.unwrap();
-        assert_eq!((memory.usage, memory.limit), (4096, 8192));
+        assert_eq!((memory.usage, memory.limit), (Some(4096), 8192));
+        assert_eq!(memory.max_usage, None);
         assert!(stats.kernel_memory.is_none());
         assert_eq!(stats.memory_swap.unwrap().limit, -1);
 
@@ -1873,11 +1879,43 @@ mod tests {
         assert_eq!(controller.memory_stat().unwrap().soft_limit_in_bytes, 1024);
         assert!(controller.get_mem().unwrap_err().is_not_found());
         fs::write(dir.join("memory.low"), "bad").unwrap();
-        assert_eq!(manager.stats().memory.memory.unwrap().usage, 4096);
+        assert_eq!(manager.stats().memory.memory.unwrap().usage, Some(4096));
         fs::write(dir.join("memory.max"), "bad").unwrap();
         let stats = manager.stats().memory;
         assert!(stats.memory.is_none());
-        assert_eq!(stats.memory_swap.unwrap().usage, 5);
+        assert_eq!(stats.memory_swap.unwrap().usage, Some(5));
+    }
+
+    #[test]
+    fn test_stats_v2_root_keeps_samples_with_missing_counters() {
+        let fixture = crate::tests::topology_fixture(CgroupVersion::V2, "memory");
+        let manager = FsManager::new(fixture.topology.clone(), CgroupPath::root()).unwrap();
+        let dir = manager.controller::<MemController>().unwrap().path();
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("memory.stat"), "anon 7\n").unwrap();
+        let stats = manager.stats().memory;
+        for sample in [stats.memory.unwrap(), stats.memory_swap.unwrap()] {
+            assert_eq!((sample.usage, sample.max_usage), (None, None));
+            assert_eq!(sample.limit, -1);
+        }
+
+        for name in [
+            "memory.current",
+            "memory.peak",
+            "memory.swap.current",
+            "memory.swap.peak",
+        ] {
+            fs::write(dir.join(name), "0\n").unwrap();
+        }
+        let stats = manager.stats().memory;
+        for sample in [stats.memory.unwrap(), stats.memory_swap.unwrap()] {
+            assert_eq!((sample.usage, sample.max_usage), (Some(0), Some(0)));
+        }
+
+        fs::write(dir.join("memory.peak"), "bad").unwrap();
+        let stats = manager.stats().memory;
+        assert!(stats.memory.is_none());
+        assert_eq!(stats.memory_swap.unwrap().max_usage, Some(0));
     }
 
     #[test]
@@ -1898,7 +1936,7 @@ mod tests {
         let stats = manager.stats();
         assert_eq!(stats.cpu.cpu_throttling.unwrap().periods, 3);
         assert!(stats.memory.memory.is_none());
-        assert_eq!(stats.memory.memory_swap.unwrap().usage, 7);
+        assert_eq!(stats.memory.memory_swap.unwrap().usage, Some(7));
     }
 
     #[test]
@@ -2385,7 +2423,7 @@ mod tests {
             assert_eq!(memory_stat.limit_in_bytes, MEMORY_512M);
             assert_eq!(memory_swap_stat.limit_in_bytes, MEMORY_512M);
             assert_eq!(memory_stat.soft_limit_in_bytes, MEMORY_512M);
-            assert_eq!(memory_stat.swappiness, 50);
+            assert_eq!(memory_stat.swappiness, Some(50));
             assert!(memory_stat.oom_control.oom_kill_disable);
         });
 

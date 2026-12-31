@@ -59,8 +59,16 @@ pub fn test_memory_res_build() {
         if !c.v2() {
             // Note: we skip the kernel memory limit assertion because on Linux
             // kernel >= 5.16 setting this value is unsupported.
-            assert_eq!(stats.swappiness, 70);
+            assert_eq!(stats.swappiness, Some(70));
+            assert!(stats.max_usage_in_bytes.is_some());
+        } else {
+            assert_eq!(stats.swappiness, None);
+            assert_eq!(
+                stats.max_usage_in_bytes.is_some(),
+                c.path().join("memory.peak").try_exists().unwrap()
+            );
         }
+        assert!(stats.usage_in_bytes.is_some());
         assert_eq!(stats.limit_in_bytes, 1024 * 1024 * 1024);
     }
 

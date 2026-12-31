@@ -82,20 +82,26 @@ fn read_root_memory_v2() {
     let controller: &MemController = root.controller_of().unwrap();
     let stats = controller.memory_stat().unwrap();
     assert!(!stats.stat.raw.is_empty());
+    assert_eq!(stats.swappiness, None);
+    let swap = controller.memswap().unwrap();
     // A namespace rooted at a child can still expose these controls.
-    if !controller
-        .path()
-        .join("memory.current")
-        .try_exists()
-        .unwrap()
-    {
+    for (name, value) in [
+        ("memory.current", stats.usage_in_bytes),
+        ("memory.peak", stats.max_usage_in_bytes),
+        ("memory.swap.current", swap.usage_in_bytes),
+        ("memory.swap.peak", swap.max_usage_in_bytes),
+    ] {
+        assert_eq!(
+            value.is_some(),
+            controller.path().join(name).try_exists().unwrap(),
+            "{name}"
+        );
+    }
+    if stats.usage_in_bytes.is_none() {
         assert_eq!(controller.get_mem().unwrap(), SetMemory::default());
         assert_eq!(stats.limit_in_bytes, -1);
         assert_eq!(stats.soft_limit_in_bytes, 0);
-        assert_eq!(stats.usage_in_bytes, 0);
-        let swap = controller.memswap().unwrap();
         assert_eq!(swap.limit_in_bytes, -1);
-        assert_eq!(swap.usage_in_bytes, 0);
     }
 }
 
