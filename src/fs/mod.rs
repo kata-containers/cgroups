@@ -24,16 +24,6 @@ macro_rules! update_and_test {
     };
 }
 
-// Preserve the released best-effort setter behavior.
-// TODO: Remove this macro once all call sites propagate setter failures.
-macro_rules! update {
-    ($self:ident, $set_func:ident, $value:expr) => {
-        if let Some(v) = $value {
-            let _ = $self.$set_func(v);
-        }
-    };
-}
-
 pub mod blkio;
 pub mod cgroup;
 pub mod cpu;
@@ -45,6 +35,7 @@ pub mod events;
 pub mod freezer;
 pub mod hierarchies;
 pub mod hugetlb;
+mod keyed;
 pub mod memory;
 pub mod net_cls;
 pub mod net_prio;
@@ -204,6 +195,20 @@ mod sealed {
         where
             E: 'static + Send + Sync + std::error::Error,
         {
+            self.read_raw_value(name, |input| parser(input.trim()))
+        }
+
+        /// Preserve line numbers, empty records and trailing newlines for
+        /// record-oriented parsers and readers that return the original text.
+        fn read_raw_value<T, E>(
+            &self,
+            name: &str,
+            parser: impl FnOnce(&str) -> std::result::Result<T, E>,
+        ) -> Result<T>
+        where
+            E: 'static + Send + Sync + std::error::Error,
+        {
+            validate_attribute_name(name, "ControllerInternal::read_raw_value")?;
             let path = self.get_path().join(name);
             let mut file = File::open(&path).map_err(|cause| {
                 Error::with_cause(
@@ -224,7 +229,7 @@ mod sealed {
                     },
                 )
             })?;
-            parser(input.trim()).map_err(|cause| {
+            parser(&input).map_err(|cause| {
                 Error::with_cause(
                     ParseError,
                     ReadFileError::Parse {
@@ -239,33 +244,33 @@ mod sealed {
         /// Write one resource file, validating its name before opening it and
         /// retaining consistent context for open and write failures.
         fn write_value(&self, name: &str, value: &str) -> Result<()> {
+            self.write_value_with_create(name, value, true)
+        }
+
+        // Opening an absent cgroupfs file with O_CREAT can return EACCES.
+        // Omit it when the caller must distinguish absence from denial.
+        fn write_value_with_create(&self, name: &str, value: &str, create: bool) -> Result<()> {
             validate_attribute_name(name, "ControllerInternal::write_value")?;
             let path = self.get_path().join(name);
-            let mut file = File::create(&path).map_err(|cause| {
-                Error::with_cause(
-                    WriteFailed(name.to_owned(), value.to_owned()),
-                    WriteFileError::Open {
-                        path: path.clone(),
-                        cause,
-                    },
-                )
-            })?;
+            let mut file = File::options()
+                .write(true)
+                .truncate(true)
+                .create(create)
+                .open(&path)
+                .map_err(|cause| {
+                    Error::with_cause(
+                        WriteFailed(name.to_owned(), value.to_owned()),
+                        WriteFileError::Open {
+                            path: path.clone(),
+                            cause,
+                        },
+                    )
+                })?;
             file.write_all(value.as_bytes()).map_err(|cause| {
                 Error::with_cause(
                     WriteFailed(name.to_owned(), value.to_owned()),
                     WriteFileError::Write { path, cause },
                 )
-            })
-        }
-
-        fn get_max_value(&self, f: &str) -> Result<MaxValue> {
-            self.open_path(f, false).and_then(|mut file| {
-                let mut string = String::new();
-                let res = file.read_to_string(&mut string);
-                match res {
-                    Ok(_) => parse_max_value(&string),
-                    Err(e) => Err(Error::with_cause(ReadFailed(f.to_string()), e)),
-                }
             })
         }
 
@@ -338,6 +343,17 @@ fn validate_attribute_name(name: &str, operation: &'static str) -> Result<()> {
         _ => return Ok(()),
     };
     Err(Error::with_cause(InvalidPath, cause))
+}
+
+/// Remember the v2 hierarchy root before entering a child. The hierarchy
+/// factory passes its mount point as `point` and leaves the legacy base empty.
+fn v2_hierarchy_root(point: &Path, root: &Path, v2: bool) -> Option<PathBuf> {
+    let root = if root.as_os_str().is_empty() {
+        point
+    } else {
+        root
+    };
+    v2.then(|| root.to_path_buf())
 }
 
 /// Read a kernel-version-dependent cgroup file.
@@ -677,8 +693,8 @@ pub struct MemoryResources {
     pub kernel_memory_limit: Option<i64>,
     /// Upper limit of memory usage of the control group's tasks.
     pub memory_hard_limit: Option<i64>,
-    /// How much memory the tasks in the control group can use when the system is under memory
-    /// pressure.
+    /// Soft limit in bytes on v1, or `memory.low` protection on v2.
+    /// The unlimited value `-1` is supported only on v1.
     pub memory_soft_limit: Option<i64>,
     /// How much of the kernel's memory (in bytes) can be used for TCP-related buffers.
     pub kernel_tcp_memory_limit: Option<i64>,

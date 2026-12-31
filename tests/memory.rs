@@ -3,10 +3,31 @@
 // SPDX-License-Identifier: Apache-2.0 or MIT
 //
 
-//! Integration tests about the hugetlb subsystem
+//! Integration tests for the memory controller.
 use cgroups_rs::core::CgroupPath;
 use cgroups_rs::fs::memory::{MemController, SetMemory};
-use cgroups_rs::fs::{Cgroup, Controller, MaxValue};
+use cgroups_rs::fs::{Cgroup, Controller, MaxValue, Resources};
+
+#[test]
+fn apply_v1_memory_and_memsw_limits_in_both_directions() {
+    cgroups_rs::skip_if_not_root!();
+    cgroups_rs::skip_if_cgroups_v2!();
+
+    let h = cgroups_rs::fs::hierarchies::auto().unwrap();
+    let cg = Cgroup::new(h, CgroupPath::new("test_v1_memory_memsw_order").unwrap()).unwrap();
+    let memory: &MemController = cg.controller_of().unwrap();
+    let mut resources = Resources::default();
+    // The kernel rejects either order if it would transiently put memory
+    // above memsw. Raising and lowering equal limits require opposite orders.
+    for limit in [512 << 20, 1 << 30, 512 << 20] {
+        resources.memory.memory_hard_limit = Some(limit);
+        resources.memory.memory_swap_limit = Some(limit);
+        cg.apply(&resources).unwrap();
+        assert_eq!(memory.memory_stat().unwrap().limit_in_bytes, limit);
+        assert_eq!(memory.memswap().unwrap().limit_in_bytes, limit);
+    }
+    cg.delete().unwrap();
+}
 
 #[test]
 fn test_disable_oom_killer() {
@@ -18,7 +39,7 @@ fn test_disable_oom_killer() {
         let mem_controller: &MemController = cg.controller_of().unwrap();
 
         // before disable
-        let m = mem_controller.memory_stat();
+        let m = mem_controller.memory_stat().unwrap();
         assert!(!m.oom_control.oom_kill_disable);
 
         // now only v1
@@ -28,7 +49,7 @@ fn test_disable_oom_killer() {
             assert!(r.is_ok());
 
             // after disable
-            let m = mem_controller.memory_stat();
+            let m = mem_controller.memory_stat().unwrap();
             assert!(m.oom_control.oom_kill_disable);
         }
     }
@@ -50,6 +71,35 @@ fn set_kmem_limit_v1() {
 }
 
 #[test]
+fn read_root_memory_v2() {
+    cgroups_rs::skip_if_not_root!();
+    cgroups_rs::skip_if_cgroups_v1!();
+
+    let root = Cgroup::load(
+        cgroups_rs::fs::hierarchies::auto().unwrap(),
+        CgroupPath::root(),
+    );
+    let controller: &MemController = root.controller_of().unwrap();
+    let stats = controller.memory_stat().unwrap();
+    assert!(!stats.stat.raw.is_empty());
+    // A namespace rooted at a child can still expose these controls.
+    if !controller
+        .path()
+        .join("memory.current")
+        .try_exists()
+        .unwrap()
+    {
+        assert_eq!(controller.get_mem().unwrap(), SetMemory::default());
+        assert_eq!(stats.limit_in_bytes, -1);
+        assert_eq!(stats.soft_limit_in_bytes, 0);
+        assert_eq!(stats.usage_in_bytes, 0);
+        let swap = controller.memswap().unwrap();
+        assert_eq!(swap.limit_in_bytes, -1);
+        assert_eq!(swap.usage_in_bytes, 0);
+    }
+}
+
+#[test]
 fn set_mem_v2() {
     cgroups_rs::skip_if_not_root!();
     cgroups_rs::skip_if_cgroups_v1!();
@@ -66,6 +116,16 @@ fn set_mem_v2() {
         assert_eq!(m.min, Some(MaxValue::Value(0)));
         assert_eq!(m.high, Some(MaxValue::Max));
         assert_eq!(m.max, Some(MaxValue::Max));
+
+        // A rejected soft limit must leave the earlier memory.max untouched.
+        let mut resources = Resources::default();
+        resources.memory.memory_hard_limit = Some(512 << 20);
+        resources.memory.memory_soft_limit = Some(-1);
+        assert_eq!(
+            cg.apply(&resources).unwrap_err().kind(),
+            &cgroups_rs::fs::error::ErrorKind::CgroupVersion
+        );
+        assert_eq!(mem_controller.get_mem().unwrap(), m);
 
         // case 2: set parts
         let m = SetMemory {

@@ -55,12 +55,13 @@ pub fn test_memory_res_build() {
 
     {
         let c: &MemController = cg.controller_of().unwrap();
+        let stats = c.memory_stat().unwrap();
         if !c.v2() {
-            // Note: we don't tests the value of c.kmem_stat().limit_in_bytes because on Linux
+            // Note: we skip the kernel memory limit assertion because on Linux
             // kernel >= 5.16 setting this value is unsupported.
-            assert_eq!(c.memory_stat().swappiness, 70);
+            assert_eq!(stats.swappiness, 70);
         }
-        assert_eq!(c.memory_stat().limit_in_bytes, 1024 * 1024 * 1024);
+        assert_eq!(stats.limit_in_bytes, 1024 * 1024 * 1024);
     }
 
     cg.delete().unwrap();

@@ -271,13 +271,7 @@ impl CpuSetController {
     /// constructing a child directly, pass its hierarchy root explicitly so
     /// configured CPU and memory-node masks remain required for that child.
     pub fn new(point: PathBuf, root: PathBuf, v2: bool) -> Self {
-        let v2_root = v2.then(|| {
-            if root.as_os_str().is_empty() {
-                point.clone()
-            } else {
-                root.clone()
-            }
-        });
+        let v2_root = super::v2_hierarchy_root(&point, &root, v2);
         Self {
             base: root,
             path: point,

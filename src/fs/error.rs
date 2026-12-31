@@ -237,9 +237,9 @@ pub enum ErrorKind {
 
     /// The path of the control group was invalid.
     ///
-    /// Cgroup path constructors and controller attribute writers reject path
-    /// traversal. Attribute-name failures retain [`AttributeNameError`] as
-    /// their source, including the original name and operation.
+    /// Cgroup path constructors and controller attribute validation reject
+    /// path traversal. Attribute-name failures retain [`AttributeNameError`]
+    /// as their source, including the original name and operation.
     #[error("the given path is invalid")]
     InvalidPath,
 

@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use crate::fs::error::ErrorKind::*;
 use crate::fs::error::*;
 
-use crate::fs::read_u64_from;
 use crate::fs::{
     ControllIdentifier, ControllerInternal, Controllers, NetworkResources, Resources, Subsystem,
 };
@@ -23,7 +22,7 @@ use crate::fs::{
 ///
 /// In essence, using `net_prio` one can set the priority of the packets emitted from the control
 /// group's tasks. This can then be used to have QoS restrictions on certain control groups and
-/// thus, prioritizing certain tasks.
+/// tasks.
 #[derive(Debug, Clone)]
 pub struct NetPrioController {
     base: PathBuf,
@@ -49,7 +48,7 @@ impl ControllerInternal for NetPrioController {
         let res: &NetworkResources = &res.network;
 
         for i in &res.priorities {
-            let _ = self.set_if_prio(&i.name, i.priority);
+            self.set_if_prio(&i.name, i.priority)?;
         }
 
         Ok(())
@@ -86,11 +85,9 @@ impl NetPrioController {
         }
     }
 
-    /// Retrieves the current priority of the emitted packets.
-    pub fn prio_idx(&self) -> u64 {
-        self.open_path("net_prio.prioidx", false)
-            .and_then(read_u64_from)
-            .unwrap_or(0)
+    /// Retrieves the current priority of the emitted packets, or an error if reading failed.
+    pub fn prio_idx(&self) -> Result<u64> {
+        self.read_value("net_prio.prioidx", str::parse::<u64>)
     }
 
     /// A map of priorities for each network interface.
@@ -120,5 +117,30 @@ impl NetPrioController {
     /// Set the priority of the network traffic on `eif` to be `prio`.
     pub fn set_if_prio(&self, eif: &str, prio: u64) -> Result<()> {
         self.write_value("net_prio.ifpriomap", &format!("{} {}", eif, prio))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestDir;
+    use std::error::Error as _;
+    use std::fs;
+
+    #[test]
+    fn prio_idx_preserves_numeric_parse_context() {
+        let dir = TestDir::new("prio-idx");
+        let net = NetPrioController::new(dir.to_path_buf(), dir.to_path_buf());
+        let target = dir.join("net_prio.prioidx");
+        fs::write(&target, " 7\n").unwrap();
+        assert_eq!(net.prio_idx().unwrap(), 7);
+        fs::write(&target, " -1\n").unwrap();
+        let error = net.prio_idx().unwrap_err();
+        assert_eq!(error.kind(), &ParseError);
+        assert!(
+            matches!(error.source().unwrap().downcast_ref::<ReadFileError>(),
+            Some(ReadFileError::Parse { path, input, cause })
+            if path == &target && input == " -1\n" && cause.is::<std::num::ParseIntError>())
+        );
     }
 }

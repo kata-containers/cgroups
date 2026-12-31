@@ -310,12 +310,12 @@ fn test_cgroup_v2() {
     mem_controller.set_memswap_limit(swp).unwrap();
     mem_controller.set_soft_limit(rev).unwrap();
 
-    let memory_stat = mem_controller.memory_stat();
+    let memory_stat = mem_controller.memory_stat().unwrap();
     println!("memory_stat {:?}", memory_stat);
     assert_eq!(mem, memory_stat.limit_in_bytes);
     assert_eq!(rev, memory_stat.soft_limit_in_bytes);
 
-    let memswap = mem_controller.memswap();
+    let memswap = mem_controller.memswap().unwrap();
     println!("memswap {:?}", memswap);
     assert_eq!(swp, memswap.limit_in_bytes);
 
